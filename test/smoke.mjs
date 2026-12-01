@@ -103,7 +103,7 @@ async function runSmoke() {
         // 3. search: fraza luzno vs fullPhrase (zaweza lub rownowaznie)
         const loose = await rpc("tools/call", {
             name: "search",
-            arguments: { query: "hipotetyczne odsetki", pageSize: 3 },
+            arguments: { query: "hipotetyczne odsetki", pageSize: 3, fullPhrase: false },
         });
         const strict = await rpc("tools/call", {
             name: "search",
@@ -116,6 +116,42 @@ async function runSmoke() {
             !strict.isError && tStrict >= 0 && tStrict <= tLoose,
             `fullPhrase zaweza: ${tStrict} <= ${tLoose}`,
         );
+
+        // 3b. autoRefine: zapytanie opisowe z przepisem (z live-testu uzytkownika:
+        //     dawalo IP Box i faktury korygujace) -> fraza przepisu, najnowsze
+        //     pierwsze, tezy o art. 15d / CIT.
+        const art = await rpc("tools/call", {
+            name: "search",
+            arguments: {
+                query: "należyta staranność przy weryfikacji kontrahentów art. 15d ustawy o CIT płatności gotówkowe",
+                pageSize: 5,
+            },
+        });
+        const artCits = art.structuredContent?.citations ?? [];
+        check(!art.isError && artCits.length > 0, "autoRefine art. 15d: sa wyniki");
+        check(
+            /art\. 15d ustawy o podatku dochodowym od osób prawnych/.test(
+                art.structuredContent?.effective_query ?? "",
+            ),
+            `autoRefine: fraza przepisu (${art.structuredContent?.effective_query})`,
+        );
+        check(
+            artCits.filter((c) => /\.4010\./.test(c.signature ?? "")).length >= 3,
+            "autoRefine art. 15d: wiekszosc wynikow to CIT (4010)",
+        );
+        check(
+            !artCits.some((c) => /IP Box/i.test(c.snippet ?? "")),
+            "autoRefine art. 15d: bez IP Box w czolowce",
+        );
+        const years = artCits.map((c) => Number((c.date ?? "0").slice(0, 4)));
+        check(Math.max(...years) >= new Date().getFullYear() - 1, `autoRefine: swieze wyniki (${years})`);
+
+        // 3c. sygnatura malymi literami ze spacjami -> normalizacja
+        const sigLow = await rpc("tools/call", {
+            name: "search_by_signature",
+            arguments: { signature: `  ${SIG.toLowerCase()} ` },
+        });
+        check(totalOf(sigLow) === 1, "search_by_signature: male litery/spacje -> 1 trafienie");
 
         // 4. tresc dokumentu + structuredContent.interpretation
         const doc = await rpc("tools/call", {
@@ -180,6 +216,14 @@ async function runSmoke() {
         check(
             !sug.isError && Array.isArray(suggestions),
             `suggest -> tablica (${suggestions?.length ?? "?"} pozycji)`,
+        );
+        const sugArt = await rpc("tools/call", {
+            name: "suggest",
+            arguments: { phrase: "art. 15d" },
+        });
+        check(
+            !(sugArt.structuredContent?.suggestions ?? []).some((x) => x.length < "art. 15d".length),
+            "suggest: bez obcietych podpowiedzi ('art. ')",
         );
     } catch (err) {
         failures.push(String(err));

@@ -11,32 +11,64 @@ Finansów (`eureka.mf.gov.pl`).
 
 **Zakres:** tylko interpretacje indywidualne (`KATEGORIA_INFORMACJI = 1`).
 
-## Instalacja jednym poleceniem (Claude Code)
+## Instalacja (prosto z GitHuba)
+
+Bez klonowania i bez publikacji w npm — `npx` pobiera repozytorium, a skrypt
+`prepare` kompiluje serwer przy instalacji (wymagany Node 18+ i `git` w PATH):
 
 ```bash
-claude mcp add eureka -- npx -y github:HelpToSave/mcp-eureka
+npx -y github:pwasniowski/mcp-eureka
+```
+
+**Claude Desktop** — `claude_desktop_config.json` (macOS:
+`~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`):
+
+```json
+{
+  "mcpServers": {
+    "eureka": {
+      "command": "npx",
+      "args": ["-y", "github:pwasniowski/mcp-eureka"]
+    }
+  }
+}
+```
+
+**Claude Code:**
+
+```bash
+claude mcp add eureka -- npx -y github:pwasniowski/mcp-eureka
 ```
 
 > **Windows:** jeśli `npx` nie odpala się bezpośrednio, użyj
-> `claude mcp add eureka -- cmd /c "npx -y github:HelpToSave/mcp-eureka"`.
-> Wymagany Node 18+ i git w PATH; pierwsze uruchomienie buduje serwer
-> (skrypt `prepare`).
+> `claude mcp add eureka -- cmd /c "npx -y github:pwasniowski/mcp-eureka"`
+> (w Claude Desktop: `"command": "cmd", "args": ["/c", "npx", "-y", "github:pwasniowski/mcp-eureka"]`).
+
+Po publikacji w npm jako `@legal-link/mcp-eureka` działa też
+`npx -y @legal-link/mcp-eureka`. Projekt jest forkiem
+[matematicsolutions/mcp-eureka](https://github.com/matematicsolutions/mcp-eureka) (MIT).
 
 ## Tooly
 
-- **`search(query, dateFrom?, dateTo?, searchInContent?, fullPhrase?, sort?, pageSize?, pageNumber?)`**
-  — wyszukiwanie po słowach kluczowych, **domyślnie sortowane po trafności**.
-  `searchInContent=true` i `fullPhrase=true` **zawężają** wynik (precyzja),
-  `sort="data_desc"` przełącza na najnowsze. Zwraca top-N z sygnaturą (SYG),
-  organem, datą wydania i tezą. Zob. [Recall i precyzja](#recall-i-precyzja-jak-pytać-eurekę).
+- **`search(query, dateFrom?, dateTo?, searchInContent?, fullPhrase?, sort?, autoRefine?, pageSize?, pageNumber?)`**
+  — wyszukiwanie po słowach kluczowych lub po przepisie (`art. 15d ustawy o CIT`).
+  **autoRefine** (domyślnie włączony) szuka przepisu jako frazy z pełną nazwą
+  ustawy, skraca długie zdania do słów kluczowych, krótkie hasła próbuje najpierw
+  jako frazę i przeszeregowuje pulę wyników po słowach kluczowych w tezie.
+  `sort="auto"` (domyślnie): przepis → najnowsze pierwsze; opis → hybryda
+  trafność + najnowsze. `dateFrom` zawęża do aktualnej linii KIS. Odpowiedź
+  zawiera linie `[autoRefine]` (co zrobiono z zapytaniem) i ostrzeżenia
+  `[slabe wyniki]` / `[aktualnosc]`. Zob. [Recall i precyzja](#recall-i-precyzja-jak-pytać-eurekę).
 - **`get_interpretation(id, section?, offset?, maxChars?)`** — treść
   interpretacji po `ID_INFORMACJI`. Zwraca metadane, pełną tezę i **fragment**
   treści (domyślnie 15 000 znaków) wraz z **mapą sekcji**. Treść jest
   oczyszczana z HTML i **sklejana w płynne akapity** (`reflowText`) — bez
   „porozrywanych" pojedynczych wierszy. Zob. [Długie dokumenty](#długie-dokumenty-sekcje-i-offset).
 - **`search_by_signature(signature)`** — skrót: szukaj po sygnaturze KIS
-  (np. `0115-KDST2-2.4011.218.2026.2.KK`).
-- **`suggest(phrase)`** — podpowiedzi fraz (autocomplete).
+  (np. `0115-KDST2-2.4011.218.2026.2.KK`; wielkość liter i spacje bez znaczenia,
+  działa też początek sygnatury; brak dokładnego trafienia → wyszukiwanie frazy).
+- **`suggest(phrase)`** — podpowiedzi fraz (autocomplete; obcięte podpowiedzi
+  typu `art. ` są odsiewane — przepisy szukaj przez `search`).
 
 Każda zwrotka zawiera `structuredContent.citations`:
 `title`, `url` (`eureka.mf.gov.pl/informacje/podglad/{id}`), `signature`, `date`,
@@ -87,7 +119,18 @@ Wyszukiwarka EUREKI to Elasticsearch z rozmytym dopasowaniem po rdzeniach słów
 co daje kilka pułapek. Wszystkie poniższe liczby zmierzone na żywym API
 2026-07-31 (skrypty w historii commitów):
 
-**1. Sortowanie po trafności, nie po dacie.** To była najpoważniejsza wada
+**0. Przepis zamiast opisu (1.4.0, zmierzone 2026-12-01).** Zapytanie
+*„należyta staranność przy weryfikacji kontrahentów art. 15d ustawy o CIT
+płatności gotówkowe"* dawało w czołówce mechanizm podzielonej płatności, opłaty
+za CRM i art. 15e. Fraza *„art. 15d ustawy o podatku dochodowym od osób
+prawnych"* (`fullPhrase`) → 273 dopasowania, wszystkie o art. 15d. Stąd
+autoRefine: przepis jest wyciągany jako fraza z rozwiniętym skrótem ustawy
+(CIT/PIT/VAT/PCC/Ordynacja), a reszta słów tylko przeszeregowuje wyniki. Ranking
+ES EUREKI faworyzuje dokumenty z lat 2010–2013 (np. *„ulga badawczo-rozwojowa"*
+bez frazy → zwolnienia CIT z 2010 r.), dlatego `sort="auto"` dla przepisu daje
+najnowsze, a dla opisu łączy 25 najtrafniejszych z 25 najnowszymi.
+
+**1. Sortowanie po trafności, nie po dacie (dla zapytań opisowych).** To była najpoważniejsza wada
 wcześniejszych wersji. Zapytanie *„50% koszty uzyskania przychodów aktor prawa
 autorskie"* (2 622 dopasowania):
 
@@ -164,10 +207,13 @@ node dist/index.js   # serwer na stdio
 ## Testy
 
 ```bash
-npm run test:parse   # offline - parsowanie/formattery/drift guard na realnych
-                     # fixture'ach API (nie wymaga sieci)
-npm run smoke        # LIVE - pelny przebieg 4 tooli po stdio przeciwko
-                     # eureka.mf.gov.pl (throttled; EUREKA miewa przerwy)
+npm test                  # drift (INSTRUCTIONS vs TOOLS/ErrorCode) + offline
+                          # parsowanie/formattery/autoRefine na fixture'ach
+npm run test:descriptors  # tools/list vs test/tools.lock.json (po celowej zmianie:
+                          # node test/descriptor-lock.mjs --update)
+npm run test:conformance  # zle typy argumentow -> invalid_args (generyczny)
+npm run smoke             # LIVE - pelny przebieg 4 tooli po stdio przeciwko
+                          # eureka.mf.gov.pl (throttled; EUREKA miewa przerwy)
 ```
 
 ## Skrypt pomocniczy: porządkowanie plików `.md`

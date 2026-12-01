@@ -1,0 +1,170 @@
+{
+  "package_version": "1.4.0",
+  "toolset_sha256": "991da6d2ea6a9c5c6e866b42772425e4046aa9113c4260f2312f6952f5a3e67c",
+  "tools": {
+    "get_interpretation": {
+      "sha256": "11c051be8a806e369f7e3ac346c67fc5e7180ed798351bb637c8c8fa11bbc368",
+      "descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": true,
+          "readOnlyHint": true
+        },
+        "description": "Pobiera interpretacje indywidualna po ID (z wynikow 'search'): metadane (sygnatura, daty, teza) + FRAGMENT tresci. Interpretacje KIS bywaja bardzo dlugie (90 tys. znakow to norma), wiec tresc zwracana jest porcjami po 15000 znakow - jedno wywolanie to NIE caly dokument. UWAGA: uzasadnienie organu jest na KONCU dokumentu, wiec domyslny fragment od poczatku go NIE zawiera - uzyj section='uzasadnienie'. Kazda zwrotka zawiera mape sekcji z pozycjami znakowymi; dalsze partie pobierz przez offset. Bledy: `missing_arg`, `not_found`, `api_changed`.",
+        "inputSchema": {
+          "properties": {
+            "id": {
+              "description": "ID interpretacji (ID_INFORMACJI) z wynikow search, np. '694514'.",
+              "type": "string"
+            },
+            "maxChars": {
+              "description": "Ile znakow tresci zwrocic (500-50000). Domyslnie 15000. Zwiekszaj ostroznie - 50000 znakow to ok. 15 tys. tokenow.",
+              "maximum": 50000,
+              "minimum": 500,
+              "type": "number"
+            },
+            "offset": {
+              "description": "Przesuniecie w znakach. Bez 'section' - od poczatku dokumentu; z 'section' - wzgledem poczatku tej sekcji. Do przewijania dlugich fragmentow (uzyj wartosci podanej w komunikacie [...]).",
+              "minimum": 0,
+              "type": "number"
+            },
+            "section": {
+              "description": "Skok do sekcji dokumentu. NAJWAZNIEJSZE: 'uzasadnienie' = ocena stanowiska i argumentacja organu (to zwykle jedyne, czego szuka doradca; lezy ok. 60-70% dlugosci dokumentu, wiec bez tego parametru pozostaje poza zasiegiem). Bez tego parametru: od poczatku dokumentu.",
+              "enum": [
+                "stan_faktyczny",
+                "pytanie",
+                "stanowisko",
+                "uzasadnienie",
+                "rozstrzygniecie",
+                "pouczenie"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "name": "get_interpretation"
+      }
+    },
+    "search": {
+      "sha256": "f0f8b57417bee171903817d67fe14f8d788e5bbfc359ef29fe136e5aecefaa12",
+      "descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": true,
+          "readOnlyHint": true
+        },
+        "description": "Przeszukuje polskie INTERPRETACJE INDYWIDUALNE (Dyrektor KIS) w systemie EUREKA (eureka.mf.gov.pl). Material doradcy podatkowego: ulga B+R, IP Box, VAT, CIT, PIT, WHT, etc. Zwraca liste z sygnatura (SYG), organem, data wydania i teza. Pelna tresc -> get_interpretation. JAK PYTAC: 2-4 slowa kluczowe z polskimi znakami albo przepis ('art. 15d ustawy o CIT'). Odwolanie do przepisu jest automatycznie szukane jako dokladna fraza z pelna nazwa ustawy (CIT/PIT/VAT/Ordynacja), a reszta slow przeszeregowuje wyniki; dlugie zdania sa skracane do slow kluczowych (autoRefine=false wylacza). Domyslny sort 'auto': przepis -> najnowsze pierwsze, opis -> trafnosc. Dla aktualnego stanowiska dodaj dateFrom (np. ostatnie 2-3 lata).",
+        "inputSchema": {
+          "properties": {
+            "autoRefine": {
+              "description": "Domyslnie true: wykrywa przepis ('art. 15d ust. 1 ustawy o CIT') i szuka go jako frazy z pelna nazwa ustawy, skraca dlugie zdania do slow kluczowych i przeszeregowuje pierwsze 50 dopasowan wg slow kluczowych w tezie. false = zapytanie wysylane 1:1.",
+              "type": "boolean"
+            },
+            "dateFrom": {
+              "description": "Data wydania od (YYYY-MM-DD). Zalecane, gdy liczy sie aktualne stanowisko KIS (np. ostatnie 2-3 lata) - starsze interpretacje moga dotyczyc nieaktualnego brzmienia przepisu.",
+              "type": "string"
+            },
+            "dateTo": {
+              "description": "Data wydania do (YYYY-MM-DD).",
+              "type": "string"
+            },
+            "fullPhrase": {
+              "description": "true = cala fraza musi wystapic DOKLADNIE (zapytanie wysylane 1:1, bez autoRefine). Mocno zaweza ('art. 22b': 120 tys. -> 4 tys.). Przydatne do utartych zwrotow ('należyta staranność'). false = slowa niezaleznie, bez wyciagania przepisu jako frazy. Pominiete = auto (przepis -> fraza, reszta -> slowa).",
+              "type": "boolean"
+            },
+            "pageNumber": {
+              "description": "Numer strony (od 1). Do paginacji.",
+              "minimum": 1,
+              "type": "number"
+            },
+            "pageSize": {
+              "description": "Liczba wynikow (1-50). Domyslnie 10.",
+              "maximum": 50,
+              "minimum": 1,
+              "type": "number"
+            },
+            "query": {
+              "description": "Slowa kluczowe, np. 'ulga badawczo-rozwojowa koszty kwalifikowane' albo 'IP Box autorskie prawo'.",
+              "type": "string"
+            },
+            "searchInContent": {
+              "description": "true = wymagaj dopasowania w pelnej tresci. To ZAWEZA wyniki (zmierzone: 'Angola' 102 -> 37 trafien), wiec sluzy precyzji, NIE zwiekszaniu liczby wynikow. Domyslnie false.",
+              "type": "boolean"
+            },
+            "sort": {
+              "description": "Kolejnosc wynikow. 'auto' (DOMYSLNE): zapytanie o przepis albo fraza dokladna -> 'data_desc' (waski, trafny zbior - liczy sie najnowsze stanowisko); zapytanie opisowe -> 'trafnosc'. 'trafnosc' = ranking EUREKI (przy zapytaniu opisowym z tysiacami dopasowan 'data_desc' zwraca najswiezsze zamiast trafnych). 'data_desc' = najnowsze pierwsze; najlepiej z zawezonym zapytaniem lub dateFrom. 'data_asc' = najstarsze.",
+              "enum": [
+                "auto",
+                "trafnosc",
+                "data_desc",
+                "data_asc"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object"
+        },
+        "name": "search"
+      }
+    },
+    "search_by_signature": {
+      "sha256": "ae7cbbdbfe9f04da0e76097f65dde806ea567686a47e699b07a2d79c76bd8e95",
+      "descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": true,
+          "readOnlyHint": true
+        },
+        "description": "Skrot: szuka interpretacji po sygnaturze KIS, np. '0115-KDST2-2.4011.218.2026.2.KK' (wielkosc liter i spacje bez znaczenia; dziala tez poczatek sygnatury). Gdy brak dokladnego dopasowania - szuka sygnatury jako frazy i to oznacza.",
+        "inputSchema": {
+          "properties": {
+            "signature": {
+              "description": "Sygnatura interpretacji KIS, np. '0115-KDST2-2.4011.218.2026.2.KK'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "signature"
+          ],
+          "type": "object"
+        },
+        "name": "search_by_signature"
+      }
+    },
+    "suggest": {
+      "sha256": "fe4ba03dc9fb932b01479110758e68b3688171f51af5efa536c37f28ec05f6e2",
+      "descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": true,
+          "readOnlyHint": true
+        },
+        "description": "Podpowiedzi fraz (autocomplete) z EUREKI dla czesciowego zapytania - pomaga doprecyzowac slowa kluczowe przed wlasciwym search.",
+        "inputSchema": {
+          "properties": {
+            "phrase": {
+              "description": "Czesciowa fraza, np. 'ulga na'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phrase"
+          ],
+          "type": "object"
+        },
+        "name": "suggest"
+      }
+    }
+  }
+}

@@ -72,8 +72,18 @@ const SORT_MODES = {
     data_asc: "ID_INFORMACJI,ASC",
 } as const;
 
+// "auto" (domyslne od 1.4.0): zapytanie o PRZEPIS (fraza "art. 15d ustawy o
+// podatku dochodowym od osób prawnych") daje waski, trafny zbior - wtedy
+// najcenniejsze jest najnowsze stanowisko -> data_desc. Zapytanie opisowe
+// (rozmyte dopasowanie, tysiace trafien) -> trafnosc, jak dotad.
 export type SortMode = keyof typeof SORT_MODES;
-export const SORT_KEYS = Object.keys(SORT_MODES) as SortMode[];
+export type SortParam = SortMode | "auto";
+export const SORT_KEYS: SortParam[] = ["auto", ...(Object.keys(SORT_MODES) as SortMode[])];
+
+export function resolveSort(sort: SortParam | undefined, mode: string, fullPhrase: boolean): SortMode {
+    if (sort && sort !== "auto") return sort;
+    return mode === "article" || fullPhrase ? "data_desc" : "trafnosc";
+}
 
 // ---------------------------------------------------------------------------
 // Klient HTTP (JSON, GET/POST)
@@ -288,7 +298,7 @@ export function reflowText(text: string): string {
 const API_CHANGED_HINT =
     "Struktura odpowiedzi API EUREKI odbiega od znanego kontraktu (odtworzonego " +
     "2026-06) - prawdopodobnie MF przebudowalo system. Zglos to: " +
-    "https://github.com/HelpToSave/mcp-eureka/issues";
+    "https://github.com/pwasniowski/mcp-eureka/issues";
 
 // Zwraca opis niezgodnosci albo null, gdy ksztalt odpowiedzi wyszukiwarki OK.
 export function searchDriftError(resp: unknown): string | null {
@@ -371,7 +381,7 @@ interface SearchResponse {
     results?: EurekaRow[];
     totalHits?: number;
     elasticDocumentId?: string;
-    sortMode?: SortMode; // dokladane lokalnie, nie pochodzi z API
+    sortMode?: string; // etykieta dokladana lokalnie, nie pochodzi z API
 }
 
 async function eurekaSearch(p: SearchParams): Promise<SearchResponse> {
@@ -484,10 +494,15 @@ async function eurekaSuggest(phrase: string): Promise<SuggestResponse> {
 }
 
 // Odsiej smieci (np. "," tokeny) - zostaw frazy z min. 3 literami.
-export function parseSuggestions(r: SuggestResponse): string[] {
+// Odsiej tez "obciete" podpowiedzi krotsze od samej frazy: dla "art. 15d"
+// EUREKA zwraca "art. " i "art.3" - to szum, nie podpowiedz.
+export function parseSuggestions(r: SuggestResponse, phrase?: string): string[] {
+    const min = phrase ? phrase.trim().length : 0;
     return (r.results ?? [])
         .map((x) => x.suggestion)
-        .filter((s) => typeof s === "string" && (s.match(/\p{L}/gu) ?? []).length >= 3);
+        .filter((s) => typeof s === "string" && (s.match(/\p{L}/gu) ?? []).length >= 3)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= min);
 }
 
 // ---------------------------------------------------------------------------
@@ -557,12 +572,323 @@ export function asciiTrapHint(query?: string): string | null {
         : null;
 }
 
+// ---------------------------------------------------------------------------
+// Doprecyzowanie zapytania (autoRefine)
+//
+// Zmierzone live 2026-12-01: ranking EUREKI dla zapytan opisowych jest slaby.
+// "należyta staranność przy weryfikacji kontrahentów art. 15d ustawy o CIT
+// płatności gotówkowe" -> czolowka: mechanizm podzielonej platnosci, oplaty za
+// CRM, R&D (art. 15e). Natomiast FRAZA "art. 15d ustawy o podatku dochodowym od
+// osób prawnych" (fullPhrase) -> 273 dopasowan, wszystkie o art. 15d CIT. Ludzie
+// pisza "ustawy o CIT", a KIS w tresci prawie zawsze pelna nazwe ustawy.
+//
+// Dlatego:
+//  1. odwolanie do przepisu ("art. 15d ust. 1 pkt 2 ustawy o CIT") wyciagamy jako
+//     FRAZE z rozwinieta nazwa ustawy; gdy fraza daje <3 trafien - luzujemy ja
+//     (bez ust./pkt, bez nazwy ustawy);
+//  2. reszta zapytania (slowa kluczowe) sluzy do LOKALNEGO przeszeregowania puli
+//     50 wynikow (dopasowanie rdzeni w tezie + zgodnosc podatku z sygnatura);
+//  3. dlugie zapytanie bez przepisu -> usuwamy slowa funkcyjne (czy, przy, w...).
+// ---------------------------------------------------------------------------
+
+interface ActAlias {
+    re: RegExp;
+    full: string;
+    tax?: "CIT" | "PIT" | "VAT";
+}
+
+// Kolejnosc ma znaczenie: pelne nazwy przed skrotami.
+const ACT_ALIASES: ActAlias[] = [
+    {
+        re: /\b(?:ustaw[ayieę]\s+)?o\s+podatku\s+dochodowym\s+od\s+osób\s+prawnych\b|\b(?:ustaw[ayieę]\s+o\s+CIT|u\.?\s?p\.?\s?d\.?\s?o\.?\s?p\.?|updop)(?![\p{L}])/iu,
+        full: "ustawy o podatku dochodowym od osób prawnych",
+        tax: "CIT",
+    },
+    {
+        re: /\b(?:ustaw[ayieę]\s+)?o\s+podatku\s+dochodowym\s+od\s+osób\s+fizycznych\b|\b(?:ustaw[ayieę]\s+o\s+PIT|u\.?\s?p\.?\s?d\.?\s?o\.?\s?f\.?|updof)(?![\p{L}])/iu,
+        full: "ustawy o podatku dochodowym od osób fizycznych",
+        tax: "PIT",
+    },
+    {
+        re: /\b(?:ustaw[ayieę]\s+)?o\s+podatku\s+od\s+towarów\s+i\s+usług\b|\b(?:ustaw[ayieę]\s+o\s+VAT|u\.?\s?p\.?\s?t\.?\s?u\.?|uptu)(?![\p{L}])/iu,
+        full: "ustawy o podatku od towarów i usług",
+        tax: "VAT",
+    },
+    {
+        re: /\b(?:ustaw[ayieę]\s+)?o\s+podatku\s+od\s+czynności\s+cywilnoprawnych\b|\bustaw[ayieę]\s+o\s+PCC(?![\p{L}])/iu,
+        full: "ustawy o podatku od czynności cywilnoprawnych",
+    },
+    {
+        re: /\bOrdynacj[aiię]\s+podatkow\w*|\bO\.p\.(?![\p{L}])/iu,
+        full: "Ordynacji podatkowej",
+    },
+];
+
+// Kod podatku w sygnaturze KIS: 0111-KDIB2-1.4010.583.2026.1.BJ -> 4010 = CIT.
+const TAX_SIG_CODE: Record<string, string> = { CIT: "4010", PIT: "4011", VAT: "4012" };
+
+const ARTICLE_RE =
+    /\bart\.?\s*(\d+[a-z]{0,3})((?:\s*ust\.?\s*\d+[a-z]{0,3})?(?:\s*pkt\.?\s*\d+[a-z]{0,3})?(?:\s*lit\.?\s*[a-z]\b)?)/iu;
+
+const STOPWORDS = new Set(
+    (
+        "a albo ale bez by być byc co czy dla do gdy i ich jak jaka jaki jakie jakich jest " +
+        "jeśli jesli już juz kiedy która które który ktora ktore ktory lub ma mają maja może moze " +
+        "na nad nie o od oraz po pod przez przy się sie są sa ta tak te tego tej to tu w we z za " +
+        "ze że ze żeby zeby czyli np też tez jako także takze kto mi mnie proszę prosze szukam " +
+        "znajdź znajdz pokaż pokaz interpretacja interpretacje interpretacji indywidualna " +
+        "indywidualne indywidualnych dotyczące dotyczace dotyczący dotyczacy dotyczy temat " +
+        "sprawie zakresie kwestia kwestii art ust pkt lit ustawy ustawa ustawie"
+    ).split(" "),
+);
+
+export interface RefinedQuery {
+    original: string;
+    mode: "article" | "phrase" | "keywords" | "raw";
+    // kolejne warianty do wyslania (pierwszy z >= MIN_PHRASE_HITS wygrywa)
+    candidates: { query: string; fullPhrase: boolean }[];
+    article?: string;
+    act?: string;
+    tax?: "CIT" | "PIT" | "VAT";
+    keywords: string[];
+    notes: string[];
+}
+
+export const MIN_PHRASE_HITS = 3;
+
+function words(s: string): string[] {
+    return (s.match(/[\p{L}\p{N}][\p{L}\p{N}-]*%?/gu) ?? []).map((w) => w.toLowerCase());
+}
+
+// Rdzen do porownan w tezie (polska fleksja): "staranności" ~ "staranność".
+export function stem(w: string): string {
+    const l = w.toLowerCase();
+    if (l.length <= 5) return l;
+    return l.slice(0, Math.max(5, Math.min(6, l.length - 2)));
+}
+
+export function refineQuery(
+    query: string,
+    opts: { fullPhrase?: boolean; autoRefine?: boolean } = {},
+): RefinedQuery {
+    const original = query.trim();
+    const raw = (fullPhrase: boolean): RefinedQuery => ({
+        original,
+        mode: "raw",
+        candidates: [{ query: original, fullPhrase }],
+        keywords: [...new Set(words(original).filter((w) => !STOPWORDS.has(w) && w.length > 2))],
+        notes: [],
+    });
+    // Jawne fullPhrase=true albo autoRefine=false -> szanujemy zapytanie 1:1.
+    if (opts.autoRefine === false || opts.fullPhrase === true) {
+        return raw(opts.fullPhrase === true);
+    }
+
+    let rest = original;
+    let act: ActAlias | undefined;
+    let actMatch: RegExpExecArray | null = null;
+    for (const a of ACT_ALIASES) {
+        actMatch = a.re.exec(rest);
+        if (actMatch) {
+            act = a;
+            break;
+        }
+    }
+    let tax = act?.tax;
+    if (!tax) {
+        const t = rest.match(/(?<![\p{L}])(CIT|PIT|VAT)(?![\p{L}])/u);
+        if (t) tax = t[1] as "CIT" | "PIT" | "VAT";
+    }
+
+    const am = ARTICLE_RE.exec(rest);
+    if (am && opts.fullPhrase !== false) {
+        const base = `art. ${am[1]}`;
+        const sub = am[2]
+            .replace(/\s*ust\.?\s*/i, " ust. ")
+            .replace(/\s*pkt\.?\s*/i, " pkt ")
+            .replace(/\s*lit\.?\s*/i, " lit. ")
+            .replace(/\s+/g, " ")
+            .trimEnd();
+        const full = base + sub;
+        const candidates: { query: string; fullPhrase: boolean }[] = [];
+        if (act) {
+            candidates.push({ query: `${full} ${act.full}`, fullPhrase: true });
+            if (sub) candidates.push({ query: `${base} ${act.full}`, fullPhrase: true });
+        }
+        candidates.push({ query: full, fullPhrase: true });
+        if (sub) candidates.push({ query: base, fullPhrase: true });
+        // reszta zapytania -> slowa kluczowe do przeszeregowania
+        rest = rest.replace(am[0], " ");
+        if (actMatch) rest = rest.replace(actMatch[0], " ");
+        const kw = [
+            ...new Set(
+                words(rest).filter(
+                    (w) => !STOPWORDS.has(w) && w.length > 2 && !/^(cit|pit|vat)$/.test(w),
+                ),
+            ),
+        ];
+        const notes = [
+            `wykryto przepis "${full}"${act ? ` (${act.full})` : ""} - szukam go jako DOKLADNEJ frazy` +
+                (kw.length ? `; pozostale slowa (${kw.join(", ")}) sluza do przeszeregowania wynikow` : ""),
+        ];
+        if (!act) {
+            notes.push(
+                "nie podano ustawy - ten sam numer artykulu wystepuje w wielu ustawach; dopisz np. 'ustawy o CIT' / 'ustawy o VAT', aby zawezic",
+            );
+        }
+        return {
+            original,
+            mode: "article",
+            candidates,
+            article: full,
+            act: act?.full,
+            tax,
+            keywords: kw,
+            notes,
+        };
+    }
+
+    const all = words(original);
+    const kw = [...new Set(all.filter((w) => !STOPWORDS.has(w) && w.length > 1))];
+    if (all.length > 5 && kw.length > 0) {
+        // Rozwiniecie skrotu ustawy nie ma tu sensu (to slowa, nie fraza) -
+        // ale "CIT"/"VAT" zostaje jako slowo (KIS uzywa tych skrotow w tezach).
+        const q = kw.slice(0, 8).join(" ");
+        return {
+            original,
+            mode: "keywords",
+            candidates: [{ query: q, fullPhrase: false }],
+            tax,
+            keywords: kw.filter((w) => w.length > 2),
+            notes: [
+                `dlugie zapytanie skrocone do slow kluczowych: "${q}"` +
+                    (kw.length > 8 ? ` (pominieto: ${kw.slice(8).join(", ")})` : ""),
+            ],
+        };
+    }
+    // Krotkie wielowyrazowe haslo ("ulga badawczo-rozwojowa", "należyta
+    // staranność"): najpierw jako FRAZA. Zmierzone 2026-12-01: bez frazy
+    // czolowka "ulga badawczo-rozwojowa" to zwolnienia CIT z 2010 r., z fraza -
+    // same interpretacje o uldze B+R. Za malo trafien -> slowa niezaleznie.
+    if (opts.fullPhrase !== false && all.length >= 2 && all.length <= 5 && kw.length >= 2) {
+        return {
+            original,
+            mode: "phrase",
+            candidates: [
+                { query: original, fullPhrase: true },
+                { query: original, fullPhrase: false },
+            ],
+            tax,
+            keywords: kw.filter((w) => w.length > 2),
+            notes: [`haslo szukane najpierw jako dokladna fraza (fullPhrase=false wylacza)`],
+        };
+    }
+    // Pojedyncze slowo / krotkie zapytanie bez slow funkcyjnych: wysylamy 1:1,
+    // ale z hybrydowym sortem "auto" i przeszeregowaniem (keywords niepuste).
+    return {
+        original,
+        mode: "keywords",
+        candidates: [{ query: original, fullPhrase: false }],
+        tax,
+        keywords: kw.filter((w) => w.length > 2),
+        notes: [],
+    };
+}
+
+// Slowa zbyt ogolne, by o czymkolwiek swiadczyly w tezie - nie licza sie do
+// przeszeregowania (zostaja w zapytaniu).
+const WEAK_RERANK = new Set(
+    "skutki skutek skutkach skutków braku brak możliwość możliwości mozliwosc sytuacji przypadku przypadek sprawa kwestia zasady zasada".split(" "),
+);
+
+function rerankStems(keywords: string[]): string[] {
+    const strong = keywords.filter((k) => !WEAK_RERANK.has(k));
+    return (strong.length ? strong : keywords).map(stem);
+}
+
+// Lokalne przeszeregowanie: liczba rdzeni slow kluczowych w tezie, zgodnosc
+// podatku z kodem sygnatury, potem data (nowsze wyzej). Stabilne.
+export function rerankRows(rows: EurekaRow[], refined: RefinedQuery): EurekaRow[] {
+    const stems = rerankStems(refined.keywords);
+    const code = refined.tax ? TAX_SIG_CODE[refined.tax] : undefined;
+    const scored = rows.map((row, i) => {
+        const teza = (asText(row["TEZA"]) ?? "").toLowerCase();
+        const sig = asText(row["SYG"]) ?? "";
+        const hits = stems.filter((s) => teza.includes(s)).length;
+        let score = hits * 2 + (stems.length > 1 && hits === stems.length ? 3 : 0);
+        if (refined.article && teza.includes(refined.article.toLowerCase())) score += 1;
+        if (code && sig.includes(`.${code}.`)) score += 1;
+        return { row, i, score, date: trimDate(asText(row["DT_WYD"])) ?? "" };
+    });
+    scored.sort((a, b) => b.score - a.score || b.date.localeCompare(a.date) || a.i - b.i);
+    return scored.map((s) => s.row);
+}
+
+// Udzial wynikow, ktorych teza zawiera choc jeden rdzen slowa kluczowego.
+export function keywordCoverage(rows: EurekaRow[], keywords: string[]): number {
+    if (rows.length === 0 || keywords.length === 0) return 1;
+    const stems = rerankStems(keywords);
+    const hit = rows.filter((r) => {
+        const t = (asText(r["TEZA"]) ?? "").toLowerCase();
+        return stems.some((s) => t.includes(s));
+    }).length;
+    return hit / rows.length;
+}
+
+export function weakResultsHint(rows: EurekaRow[], refined: RefinedQuery): string | null {
+    if (refined.mode === "article" || rows.length < 3) return null;
+    if (refined.keywords.length < 2) return null;
+    const cov = keywordCoverage(rows, refined.keywords);
+    if (cov >= 0.3) return null;
+    const core = refined.keywords.slice(0, 2).join(" ");
+    return (
+        `[slabe wyniki] Tylko ${Math.round(cov * 100)}% tez zawiera ktorekolwiek ze slow ` +
+        `kluczowych - ranking EUREKI dla zapytan opisowych bywa przypadkowy. Sprobuj: ` +
+        `(1) fraza dokladna z 2-3 slow, np. search(query="${core}", fullPhrase=true); ` +
+        `(2) jesli pytanie dotyczy przepisu - podaj go wprost ("art. 15d ustawy o CIT"); ` +
+        `(3) suggest(phrase="${refined.keywords[0]}") po terminologie KIS; ` +
+        `(4) sort="data_desc" + dateFrom, gdy liczy sie aktualne stanowisko.`
+    );
+}
+
+// Gdy czolowka wynikow jest stara - podpowiedz dateFrom / data_desc.
+export function recencyHint(rows: EurekaRow[], sort: string, now = new Date()): string | null {
+    // sort: etykieta trybu; "auto (trafnosc + najnowsze)" juz miesza najnowsze.
+    if (/data_desc|najnowsze/.test(sort) || rows.length < 3) return null;
+    const years = rows
+        .map((r) => Number((trimDate(asText(r["DT_WYD"])) ?? "").slice(0, 4)))
+        .filter((y) => y > 1990)
+        .sort((a, b) => a - b);
+    if (years.length < 3) return null;
+    const median = years[Math.floor(years.length / 2)];
+    const cutoff = now.getFullYear() - 3;
+    if (median >= cutoff) return null;
+    return (
+        `[aktualnosc] Wiekszosc pokazanych interpretacji pochodzi sprzed ${cutoff} r. ` +
+        `(mediana: ${median}). Przepisy i stanowisko KIS mogly sie zmienic - dla aktualnej ` +
+        `linii uzyj sort="data_desc" albo dateFrom="${cutoff}-01-01".`
+    );
+}
+
+export interface SearchExtras {
+    notes?: string[]; // co zrobil autoRefine (przed wynikami)
+    hints?: string[]; // ostrzezenia o jakosci wynikow (po wynikach)
+    effectiveQuery?: string;
+    rerankedPool?: number;
+}
+
 export function formatSearchResults(
     headline: string,
     resp: SearchResponse,
     query?: string,
+    extras: SearchExtras = {},
 ): string {
     const rows = resp.results ?? [];
+    const noteLines = (extras.notes ?? []).map((n) => `[autoRefine] ${n}`);
+    if (extras.effectiveQuery !== undefined && extras.effectiveQuery !== query) {
+        noteLines.push(`[autoRefine] zapytanie wyslane do EUREKI: "${extras.effectiveQuery}"`);
+    }
+    if (noteLines.length) headline = headline + "\n" + noteLines.join("\n");
     if (rows.length === 0) {
         const hint = asciiTrapHint(query);
         return (
@@ -584,6 +910,10 @@ export function formatSearchResults(
     lines.push(
         `Dopasowan wg EUREKI: ${total} (pokazano ${rows.length}, sortowanie: ${
             resp.sortMode ?? "trafnosc"
+        }${
+            extras.rerankedPool
+                ? `, przeszeregowane lokalnie wg slow kluczowych w tezie w obrebie ${extras.rerankedPool} pierwszych dopasowan`
+                : ""
         }).`,
     );
     if (total > 1000) {
@@ -610,6 +940,7 @@ export function formatSearchResults(
         lines.push(`  (pelna tresc: get_interpretation id="${id}")`);
         lines.push("");
     }
+    for (const h of extras.hints ?? []) lines.push(h, "");
     if (total > rows.length) {
         lines.push(
             `[Dalsze dopasowania: ${total - rows.length}. Zwieksz pageNumber, zaweź` +
@@ -866,7 +1197,7 @@ const INSTRUCTIONS = `Ten serwer MCP udostepnia polskie INTERPRETACJE INDYWIDUAL
 1. \`search_by_signature\` - po sygnaturze KIS (np. "0115-KDST2-2.4011.218.2026.2.KK"). Najszybciej.
 
 ### Szerokie szukanie
-2. \`search\` - po słowach kluczowych (query), z opcjonalnym zakresem dat (dateFrom/dateTo, YYYY-MM-DD), flagami searchInContent i fullPhrase (obie ZAWĘŻAJĄ) oraz sort (domyślnie trafność). Zwraca listę z sygnaturą, organem, datą i tezą.
+2. \`search\` - po słowach kluczowych (query), z opcjonalnym zakresem dat (dateFrom/dateTo, YYYY-MM-DD), flagami searchInContent i fullPhrase (obie ZAWĘŻAJĄ) oraz sort (domyślnie "auto"). Zwraca listę z sygnaturą, organem, datą i tezą. Linie \`[autoRefine]\` mówią, jak zapytanie zostało przekształcone; \`[slabe wyniki]\` i \`[aktualnosc]\` - że trzeba je poprawić.
 3. \`suggest\` - podpowiedzi fraz, gdy zapytanie jest niejednoznaczne.
 
 ## Jak pytać, żeby trafiać (recall i precyzja)
@@ -874,10 +1205,12 @@ const INSTRUCTIONS = `Ten serwer MCP udostepnia polskie INTERPRETACJE INDYWIDUAL
 Wyszukiwarka EUREKI to Elasticsearch z rozmytym dopasowaniem po rdzeniach słów. Zmierzone zachowania, których musisz być świadomy:
 
 - **PISZ Z POLSKIMI ZNAKAMI.** EUREKA NIE normalizuje diakrytyków. "podwyzszone koszty uzyskania" = **0 trafień**, "podwyższone koszty uzyskania" = **293 077**. To najczęstsza cicha przyczyna pustego wyniku. Zawsze: ą, ć, ę, ł, ń, ó, ś, ź, ż.
+- **Pytasz o przepis? Podaj go wprost:** "art. 15d ustawy o CIT" (+ ewentualnie 1-2 słowa tematu). autoRefine szuka wtedy frazy "art. 15d ustawy o podatku dochodowym od osób prawnych" (zmierzone: 273 trafienia, wszystkie o art. 15d), a pozostałe słowa przeszeregowują wyniki. Zdanie opisowe z tym samym przepisem dawało w czołówce IP Box i faktury korygujące.
 - **2-4 słowa kluczowe, nie całe zdanie.** Długie frazy rozmywają ranking ("aktor" 14 322 → "50% koszty uzyskania przychodu twórca aktor" 2 342, ale z gorszym dopasowaniem czołówki).
 - **Kilka wąskich zapytań bije jedno szerokie.** Pytanie o 50% KUP dla aktorów: osobno "honorarium autorskie aktor", "prawa pokrewne artysty wykonawcy", "50% koszty uzyskania przychodów twórca". Terminologia KIS bywa inna niż potoczna - sprawdź warianty, zanim uznasz, że interpretacji nie ma.
 - **Liczba dopasowań jest zawyżona.** "aktor" daje 14 322 dopasowań, co NIE znaczy 14 322 interpretacji o aktorach. Nigdy nie podawaj tej liczby użytkownikowi jako liczby trafnych interpretacji - oceniaj trafność po tezach.
-- **Sortowanie: zostaw domyślną trafność.** \`sort="data_desc"\` przy tysiącach dopasowań zwraca najnowsze, a nie trafne - używaj go wyłącznie, gdy pytanie wprost dotyczy aktualności.
+- **Sortowanie: zostaw "auto".** Dla przepisu/frazy daje najnowsze pierwsze, dla opisu - trafność. \`sort="data_desc"\` przy zapytaniu opisowym (tysiące dopasowań) zwraca najnowsze, a nie trafne - łącz go z frazą albo dateFrom.
+- **Aktualność:** stanowisko KIS i brzmienie przepisów się zmienia - gdy użytkownik pyta o obecną praktykę, dodaj \`dateFrom\` (np. ostatnie 2-3 lata).
 - **searchInContent i fullPhrase zawężają**, nie poszerzają. Gdy masz za mało wyników - wyłącz je. Gdy za dużo szumu - włącz.
 - **Zero wyników to zwykle wada zapytania, nie brak interpretacji.** Zanim odpowiesz "nie ma", spróbuj: diakrytyki, krótsze zapytanie, synonim, \`suggest\`.
 
@@ -903,6 +1236,7 @@ Wyszukiwarka EUREKI to Elasticsearch z rozmytym dopasowaniem po rdzeniach słów
 
 Tool zwraca \`isError: true\` + tekst z prefiksem \`[code]\`:
 - \`missing_arg\` - brak wymaganego argumentu (id / signature / query).
+- \`invalid_args\` - argument ma zły TYP wobec inputSchema (np. pageSize jako tekst), zła wartość enum (sort/section) albo zły format daty. Popraw wywołanie i powtórz - to błąd wywołania, nie źródła.
 - \`not_found\` - brak dokumentu/wynikow. Sprobuj innego query lub searchInContent=true.
 - \`upstream_error\` - blad EUREKI (HTTP/timeout). Retry raz przed surface do uzytkownika.
 - \`api_changed\` - struktura odpowiedzi EUREKI odbiega od znanego kontraktu (MF przebudowalo nieoficjalne API). NIE ponawiaj - przekaz uzytkownikowi, ze konektor wymaga aktualizacji.
@@ -934,9 +1268,15 @@ const TOOLS = [
         description:
             "Przeszukuje polskie INTERPRETACJE INDYWIDUALNE (Dyrektor KIS) w systemie " +
             "EUREKA (eureka.mf.gov.pl). Material doradcy podatkowego: ulga B+R, IP Box, " +
-            "VAT, CIT, PIT, WHT, etc. Domyslnie szuka w tezie i metadanych; ustaw " +
-            "searchInContent=true, by szukac w pelnej tresci. Zwraca liste z sygnatura " +
-            "(SYG), organem, data wydania i teza. Pelna tresc -> get_interpretation.",
+            "VAT, CIT, PIT, WHT, etc. Zwraca liste z sygnatura (SYG), organem, data " +
+            "wydania i teza. Pelna tresc -> get_interpretation. " +
+            "JAK PYTAC: 2-4 slowa kluczowe z polskimi znakami albo przepis " +
+            "('art. 15d ustawy o CIT'). Odwolanie do przepisu jest automatycznie " +
+            "szukane jako dokladna fraza z pelna nazwa ustawy (CIT/PIT/VAT/Ordynacja), " +
+            "a reszta slow przeszeregowuje wyniki; dlugie zdania sa skracane do slow " +
+            "kluczowych (autoRefine=false wylacza). Domyslny sort 'auto': przepis -> " +
+            "najnowsze pierwsze, opis -> trafnosc. Dla aktualnego stanowiska dodaj " +
+            "dateFrom (np. ostatnie 2-3 lata).",
         inputSchema: {
             type: "object",
             properties: {
@@ -947,7 +1287,10 @@ const TOOLS = [
                 },
                 dateFrom: {
                     type: "string",
-                    description: "Data wydania od (YYYY-MM-DD).",
+                    description:
+                        "Data wydania od (YYYY-MM-DD). Zalecane, gdy liczy sie aktualne " +
+                        "stanowisko KIS (np. ostatnie 2-3 lata) - starsze interpretacje " +
+                        "moga dotyczyc nieaktualnego brzmienia przepisu.",
                 },
                 dateTo: {
                     type: "string",
@@ -963,19 +1306,31 @@ const TOOLS = [
                 fullPhrase: {
                     type: "boolean",
                     description:
-                        "true = cala fraza musi wystapic DOKLADNIE. Mocno zaweza " +
-                        "('art. 22b': 120 tys. -> 4 tys.). Przydatne do przepisow " +
-                        "i utartych zwrotow. Domyslnie false = slowa niezaleznie.",
+                        "true = cala fraza musi wystapic DOKLADNIE (zapytanie wysylane " +
+                        "1:1, bez autoRefine). Mocno zaweza ('art. 22b': 120 tys. -> " +
+                        "4 tys.). Przydatne do utartych zwrotow ('należyta staranność'). " +
+                        "false = slowa niezaleznie, bez wyciagania przepisu jako frazy. " +
+                        "Pominiete = auto (przepis -> fraza, reszta -> slowa).",
                 },
                 sort: {
                     type: "string",
-                    enum: ["trafnosc", "data_desc", "data_asc"],
+                    enum: ["auto", "trafnosc", "data_desc", "data_asc"],
                     description:
-                        "Kolejnosc wynikow. 'trafnosc' (DOMYSLNE) = ranking dopasowania " +
-                        "- prawie zawsze tego chcesz. 'data_desc' = najnowsze pierwsze; " +
-                        "uzywaj TYLKO gdy pytanie dotyczy aktualnosci ('najnowsze " +
-                        "interpretacje o...'), bo przy tysiacach dopasowan zwraca " +
-                        "najswiezsze zamiast trafnych. 'data_asc' = najstarsze.",
+                        "Kolejnosc wynikow. 'auto' (DOMYSLNE): zapytanie o przepis albo " +
+                        "fraza dokladna -> 'data_desc' (waski, trafny zbior - liczy sie " +
+                        "najnowsze stanowisko); zapytanie opisowe -> 'trafnosc'. " +
+                        "'trafnosc' = ranking EUREKI (przy zapytaniu opisowym z " +
+                        "tysiacami dopasowan 'data_desc' zwraca najswiezsze zamiast " +
+                        "trafnych). 'data_desc' = najnowsze pierwsze; najlepiej z " +
+                        "zawezonym zapytaniem lub dateFrom. 'data_asc' = najstarsze.",
+                },
+                autoRefine: {
+                    type: "boolean",
+                    description:
+                        "Domyslnie true: wykrywa przepis ('art. 15d ust. 1 ustawy o CIT') " +
+                        "i szuka go jako frazy z pelna nazwa ustawy, skraca dlugie zdania " +
+                        "do slow kluczowych i przeszeregowuje pierwsze 50 dopasowan wg " +
+                        "slow kluczowych w tezie. false = zapytanie wysylane 1:1.",
                 },
                 pageSize: {
                     type: "number",
@@ -1054,7 +1409,9 @@ const TOOLS = [
         annotations: READ_ONLY_ANNOTATIONS,
         description:
             "Skrot: szuka interpretacji po sygnaturze KIS, np. " +
-            "'0115-KDST2-2.4011.218.2026.2.KK'. Odpowiednik search z fraza = sygnatura.",
+            "'0115-KDST2-2.4011.218.2026.2.KK' (wielkosc liter i spacje bez znaczenia; " +
+            "dziala tez poczatek sygnatury). Gdy brak dokladnego dopasowania - szuka " +
+            "sygnatury jako frazy i to oznacza.",
         inputSchema: {
             type: "object",
             properties: {
@@ -1090,7 +1447,7 @@ const TOOLS = [
 // Setup serwera MCP
 // ---------------------------------------------------------------------------
 
-type ErrorCode = "missing_arg" | "not_found" | "upstream_error" | "api_changed";
+type ErrorCode = "missing_arg" | "invalid_args" | "not_found" | "upstream_error" | "api_changed";
 
 function errorResult(text: string, code: ErrorCode) {
     return {
@@ -1100,8 +1457,64 @@ function errorResult(text: string, code: ErrorCode) {
     };
 }
 
+// --- Walidacja argumentow wobec ZADEKLAROWANEGO inputSchema ---------------
+// (port z matematicsolutions/mcp-eureka v0.2.0, fix mcp-conformance
+// `tools-call-invalid-args`). SDK waliduje tylko koperte zadania - pole
+// `arguments` nie bylo sprawdzane wobec inputSchema. Zakres: TYPY + pola
+// WYMAGANE. Brak wymaganego = `missing_arg` (jak dotad), zly typ = `invalid_args`.
+// `enum` sprawdzaja handlery (sort, section). Nieznane pola przepuszczamy.
+type JsonType = "string" | "number" | "integer" | "boolean" | "array" | "object";
+
+function typeOk(v: unknown, t: JsonType): boolean {
+    switch (t) {
+        case "string":  return typeof v === "string";
+        case "number":  return typeof v === "number" && Number.isFinite(v);
+        case "integer": return typeof v === "number" && Number.isInteger(v);
+        case "boolean": return typeof v === "boolean";
+        case "array":   return Array.isArray(v);
+        case "object":  return typeof v === "object" && v !== null && !Array.isArray(v);
+        default:        return true;
+    }
+}
+
+function describeType(v: unknown): string {
+    if (Array.isArray(v)) return "array";
+    if (v === null) return "null";
+    return typeof v;
+}
+
+export function validateArgs(
+    toolName: string,
+    args: Record<string, unknown>,
+): { msg: string; code: ErrorCode } | null {
+    const tool = TOOLS.find((t) => t.name === toolName);
+    if (!tool) return null;
+    const schema = tool.inputSchema as unknown as {
+        properties?: Record<string, { type?: string | string[] }>;
+        required?: readonly string[];
+    };
+    for (const req of schema.required ?? []) {
+        if (args[req] === undefined || args[req] === null) {
+            return { msg: `parametr '${req}' jest wymagany.`, code: "missing_arg" };
+        }
+    }
+    for (const [key, val] of Object.entries(args)) {
+        if (val === undefined || val === null) continue;
+        const spec = schema.properties?.[key];
+        if (!spec || !spec.type) continue;
+        const types = (Array.isArray(spec.type) ? spec.type : [spec.type]) as JsonType[];
+        if (!types.some((t) => typeOk(val, t))) {
+            return {
+                msg: `parametr '${key}' ma byc typu ${types.join(" | ")}, dostano ${describeType(val)}.`,
+                code: "invalid_args",
+            };
+        }
+    }
+    return null;
+}
+
 const server = new Server(
-    { name: "mcp-eureka", version: "1.3.1" }, // sync z package.json "version"
+    { name: "mcp-eureka", version: "1.4.0" }, // sync z package.json "version"
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
 );
 
@@ -1114,16 +1527,22 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     })),
 }));
 
-async function handleSearch(headline: string, params: SearchParams) {
-    const resp = await eurekaSearch(params);
+async function handleSearch(
+    headline: string,
+    params: SearchParams,
+    extras: SearchExtras = {},
+    respOverride?: SearchResponse,
+) {
+    const resp = respOverride ?? (await eurekaSearch(params));
     const drift = searchDriftError(resp);
     if (drift) return errorResult(`${drift}. ${API_CHANGED_HINT}`, "api_changed");
-    resp.sortMode = params.sort ?? "trafnosc";
+    resp.sortMode = resp.sortMode ?? params.sort ?? "trafnosc";
+    const qWarn = asciiTrapHint(params.query);
     return {
         content: [
             {
                 type: "text",
-                text: formatSearchResults(headline, resp, params.query),
+                text: formatSearchResults(headline, resp, params.query, extras),
             },
         ],
         structuredContent: {
@@ -1131,66 +1550,183 @@ async function handleSearch(headline: string, params: SearchParams) {
             total_hits: resp.totalHits ?? (resp.results ?? []).length,
             fuzzy_total: true, // totalHits = rozmyte dopasowania, nie trafne wyniki
             sort: resp.sortMode,
-            ...(asciiTrapHint(params.query) && {
-                query_warning: asciiTrapHint(params.query),
+            ...(extras.effectiveQuery !== undefined && {
+                effective_query: extras.effectiveQuery,
             }),
+            ...(extras.notes?.length && { refinement: extras.notes }),
+            ...(extras.hints?.length && { quality_hints: extras.hints }),
+            ...(qWarn && { query_warning: qWarn }),
         },
     };
+}
+
+// search z autoRefine: wybor frazy przepisu (z luzowaniem), sort "auto",
+// lokalne przeszeregowanie puli i ocena jakosci wynikow.
+const RERANK_POOL = 50;
+
+async function smartSearch(
+    a: { query: string; sort?: SortParam; autoRefine?: boolean } & Omit<SearchParams, "query" | "sort">,
+    headline: string,
+) {
+    const refined = refineQuery(a.query, {
+        fullPhrase: a.fullPhrase,
+        autoRefine: a.autoRefine,
+    });
+    const pageSize = Math.min(50, Math.max(1, a.pageSize ?? 10));
+    const page = Math.max(1, a.pageNumber ?? 1);
+    const sortParam: SortParam = a.sort ?? "auto";
+    const canRerank = refined.mode !== "raw" && refined.keywords.length > 0 && page === 1;
+    // "auto" na 1. stronie przy zapytaniu opisowym = HYBRYDA: pula 25 najtrafniejszych
+    // (ranking EUREKI) + 25 najnowszych, scalona i przeszeregowana lokalnie po
+    // slowach kluczowych w tezie. Ranking ES EUREKI faworyzuje stare (2010-2013)
+    // dokumenty, a samo data_desc gubi starsze trafne - hybryda bierze oba.
+    const hybrid = sortParam === "auto" && canRerank && refined.mode !== "article";
+
+    const fetchOnce = (c: { query: string; fullPhrase: boolean }, sort: SortMode, size: number) =>
+        eurekaSearch({ ...a, query: c.query, fullPhrase: c.fullPhrase, sort, pageSize: size, pageNumber: page });
+
+    let resp: SearchResponse | undefined;
+    let used = refined.candidates[0];
+    let sortLabel = "";
+    for (let i = 0; i < refined.candidates.length; i++) {
+        const c = refined.candidates[i];
+        used = c;
+        if (hybrid) {
+            const rel = await fetchOnce(c, "trafnosc", RERANK_POOL / 2);
+            if (searchDriftError(rel)) { resp = rel; break; }
+            const enough = (rel.totalHits ?? 0) >= MIN_PHRASE_HITS || i === refined.candidates.length - 1;
+            if (!enough) {
+                refined.notes.push(`fraza "${c.query}" dala ${rel.totalHits ?? 0} trafien - luzuje`);
+                continue;
+            }
+            const rec = (rel.totalHits ?? 0) > RERANK_POOL / 2
+                ? await fetchOnce(c, "data_desc", RERANK_POOL / 2)
+                : { results: [] as EurekaRow[] };
+            const seen = new Set<string>();
+            const merged: EurekaRow[] = [];
+            for (const r of [...(rel.results ?? []), ...(rec.results ?? [])]) {
+                const id = asText(r["ID_INFORMACJI"]) ?? "";
+                if (seen.has(id)) continue;
+                seen.add(id);
+                merged.push(r);
+            }
+            resp = { ...rel, results: merged };
+            sortLabel = "auto (trafnosc + najnowsze)";
+            break;
+        }
+        const sort = resolveSort(sortParam, refined.mode, c.fullPhrase && refined.mode === "article");
+        const r = await fetchOnce(c, sort, canRerank ? RERANK_POOL : pageSize);
+        resp = r;
+        sortLabel = sortParam === "auto" ? `auto (${sort})` : sort;
+        if (searchDriftError(r)) break;
+        const last = i === refined.candidates.length - 1;
+        if (last || (r.totalHits ?? 0) >= MIN_PHRASE_HITS) break;
+        refined.notes.push(
+            `fraza "${c.query}" dala ${r.totalHits ?? 0} trafien - luzuje do "${refined.candidates[i + 1].query}"`,
+        );
+    }
+    resp = resp!;
+    if (!searchDriftError(resp) && resp.results && canRerank) {
+        resp.results = rerankRows(resp.results, refined).slice(0, pageSize);
+    }
+    const pool = canRerank ? RERANK_POOL : undefined;
+    resp.sortMode = sortLabel;
+    const rows = resp.results ?? [];
+    const hints = [weakResultsHint(rows, refined), recencyHint(rows, sortLabel)].filter(
+        (h): h is string => !!h,
+    );
+    const extras: SearchExtras = {
+        notes: refined.notes,
+        hints,
+        effectiveQuery: used.query + (used.fullPhrase ? " [fraza]" : ""),
+        rerankedPool: pool,
+    };
+    return handleSearch(
+        headline,
+        { ...a, query: a.query, fullPhrase: used.fullPhrase, sort: undefined },
+        extras,
+        resp,
+    );
+}
+
+// Sygnatury KIS sa pisane wielkimi literami; uzytkownicy wklejaja je ze
+// spacjami albo malymi literami - filtr SYG w EUREKA jest czuly na wielkosc liter.
+export function normalizeSignature(sig: string): string {
+    return sig.trim().replace(/\s+/g, "").toLocaleUpperCase("pl-PL");
 }
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
     const a = (args ?? {}) as Record<string, unknown>;
+    const invalid = validateArgs(name, a);
+    if (invalid) return errorResult(invalid.msg, invalid.code);
 
     try {
         switch (name) {
             case "search": {
-                if (!a.query || typeof a.query !== "string") {
+                if (!a.query || typeof a.query !== "string" || !a.query.trim()) {
                     return errorResult("parametr 'query' jest wymagany.", "missing_arg");
                 }
-                if (
-                    a.sort !== undefined &&
-                    (typeof a.sort !== "string" || !SORT_KEYS.includes(a.sort as SortMode))
-                ) {
+                if (a.sort !== undefined && !SORT_KEYS.includes(a.sort as SortParam)) {
                     return errorResult(
                         `parametr 'sort' musi byc jedna z wartosci: ${SORT_KEYS.join(", ")}.`,
-                        "missing_arg",
+                        "invalid_args",
                     );
                 }
-                const headline = `Wynik search(query="${a.query}", daty=${a.dateFrom ?? "*"}..${a.dateTo ?? "*"}, wTresci=${a.searchInContent === true}, calaFraza=${a.fullPhrase === true}, sort=${a.sort ?? "trafnosc"}):`;
-                return await handleSearch(headline, {
-                    query: a.query,
-                    dateFrom:
-                        typeof a.dateFrom === "string" ? a.dateFrom : undefined,
-                    dateTo: typeof a.dateTo === "string" ? a.dateTo : undefined,
-                    searchInContent:
-                        typeof a.searchInContent === "boolean"
-                            ? a.searchInContent
-                            : undefined,
-                    fullPhrase:
-                        typeof a.fullPhrase === "boolean"
-                            ? a.fullPhrase
-                            : undefined,
-                    sort: typeof a.sort === "string" ? (a.sort as SortMode) : undefined,
-                    pageSize:
-                        typeof a.pageSize === "number" ? a.pageSize : undefined,
-                    pageNumber:
-                        typeof a.pageNumber === "number"
-                            ? a.pageNumber
-                            : undefined,
-                });
+                for (const k of ["dateFrom", "dateTo"] as const) {
+                    if (a[k] !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(a[k]))) {
+                        return errorResult(
+                            `parametr '${k}' musi miec format YYYY-MM-DD (dostano '${a[k]}').`,
+                            "invalid_args",
+                        );
+                    }
+                }
+                const headline = `Wynik search(query="${a.query}", daty=${a.dateFrom ?? "*"}..${a.dateTo ?? "*"}, wTresci=${a.searchInContent === true}, calaFraza=${a.fullPhrase ?? "auto"}, sort=${a.sort ?? "auto"}):`;
+                return await smartSearch(
+                    {
+                        query: a.query,
+                        dateFrom: a.dateFrom as string | undefined,
+                        dateTo: a.dateTo as string | undefined,
+                        searchInContent: a.searchInContent as boolean | undefined,
+                        fullPhrase: a.fullPhrase as boolean | undefined,
+                        sort: a.sort as SortParam | undefined,
+                        autoRefine: a.autoRefine as boolean | undefined,
+                        pageSize: a.pageSize as number | undefined,
+                        pageNumber: a.pageNumber as number | undefined,
+                    },
+                    headline,
+                );
             }
 
             case "search_by_signature": {
-                if (!a.signature || typeof a.signature !== "string") {
+                if (!a.signature || typeof a.signature !== "string" || !a.signature.trim()) {
                     return errorResult(
                         "parametr 'signature' jest wymagany.",
                         "missing_arg",
                     );
                 }
+                const sig = normalizeSignature(a.signature);
+                const head = `Wynik search_by_signature(signature="${sig}"):`;
+                const exact = await eurekaSearch({ signature: sig, pageSize: 10 });
+                if (searchDriftError(exact) || (exact.results ?? []).length > 0) {
+                    return await handleSearch(head, { signature: sig }, {}, exact);
+                }
+                // Brak dokladnego dopasowania: sygnatura jako fraza w wyszukiwarce
+                // (lapie m.in. literowki w sufiksie i sygnatury cytowane w tezach).
+                const loose = await eurekaSearch({
+                    query: sig,
+                    fullPhrase: true,
+                    pageSize: 10,
+                });
                 return await handleSearch(
-                    `Wynik search_by_signature(signature="${a.signature}"):`,
-                    { signature: a.signature, pageSize: 10 },
+                    head,
+                    { query: sig },
+                    {
+                        notes: [
+                            `brak interpretacji o sygnaturze dokladnie "${sig}" - pokazuje wyniki wyszukiwania sygnatury jako frazy (sprawdz, czy to ta sama sprawa)`,
+                        ],
+                    },
+                    loose,
                 );
             }
 
@@ -1216,7 +1752,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 ) {
                     return errorResult(
                         `parametr 'section' musi byc jedna z wartosci: ${SECTION_KEYS.join(", ")}.`,
-                        "missing_arg",
+                        "invalid_args",
                     );
                 }
                 const view: TextView = {
@@ -1268,11 +1804,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 if (sdrift) {
                     return errorResult(`${sdrift}. ${API_CHANGED_HINT}`, "api_changed");
                 }
-                const sugg = parseSuggestions(raw);
+                const sugg = parseSuggestions(raw, a.phrase);
+                const isArticle = ARTICLE_RE.test(a.phrase);
                 const text =
                     sugg.length > 0
                         ? `Podpowiedzi dla "${a.phrase}":\n- ` + sugg.join("\n- ")
-                        : `Brak podpowiedzi dla "${a.phrase}".`;
+                        : `Brak podpowiedzi dla "${a.phrase}".` +
+                          (isArticle
+                              ? ` Autocomplete EUREKI nie podpowiada przepisow - uzyj search(query="${a.phrase} ustawy o ...") (przepis jest szukany jako fraza).`
+                              : " Sprobuj krotszego poczatku frazy (1-2 slowa) z polskimi znakami.");
                 return {
                     content: [{ type: "text", text }],
                     structuredContent: { suggestions: sugg },

@@ -29,6 +29,15 @@ const {
     asciiTrapHint,
     stripHtml,
     reflowText,
+    refineQuery,
+    rerankRows,
+    keywordCoverage,
+    weakResultsHint,
+    recencyHint,
+    resolveSort,
+    normalizeSignature,
+    validateArgs,
+    stem,
 } = require(join(__dirname, "..", "dist", "index.js"));
 
 const failures = [];
@@ -292,6 +301,99 @@ check(
     reflowText("linia pierwsza\nlinia druga") === "linia pierwsza linia druga",
     "reflowText: sklejanie zawijanych wierszy",
 );
+
+
+// --- 1.4.0: autoRefine (przepis jako fraza, slowa kluczowe, przeszeregowanie) ---
+{
+    // Zapytanie z live-testu uzytkownika: dawalo IP Box i faktury korygujace.
+    const r = refineQuery(
+        "należyta staranność przy weryfikacji kontrahentów art. 15d ustawy o CIT płatności gotówkowe",
+    );
+    check(r.mode === "article", `art. 15d: tryb ${r.mode}`);
+    check(
+        r.candidates[0].query === "art. 15d ustawy o podatku dochodowym od osób prawnych" &&
+            r.candidates[0].fullPhrase === true,
+        `art. 15d: pierwsza fraza = ${JSON.stringify(r.candidates[0])}`,
+    );
+    check(r.tax === "CIT", "art. 15d: podatek CIT");
+    check(
+        r.keywords.includes("należyta") && r.keywords.includes("kontrahentów") && !r.keywords.includes("przy"),
+        `art. 15d: slowa kluczowe ${r.keywords.join(",")}`,
+    );
+    check(resolveSort("auto", r.mode, true) === "data_desc", "auto + przepis -> data_desc");
+    check(resolveSort(undefined, "keywords", false) === "trafnosc", "auto + opis -> trafnosc");
+    check(resolveSort("data_asc", "article", true) === "data_asc", "jawny sort wygrywa");
+
+    const r2 = refineQuery("art. 15d ust. 1 pkt 2 updop");
+    check(
+        r2.candidates.map((c) => c.query).join(" | ") ===
+            "art. 15d ust. 1 pkt 2 ustawy o podatku dochodowym od osób prawnych | " +
+                "art. 15d ustawy o podatku dochodowym od osób prawnych | art. 15d ust. 1 pkt 2 | art. 15d",
+        `luzowanie frazy: ${r2.candidates.map((c) => c.query).join(" | ")}`,
+    );
+    const r3 = refineQuery("art. 86 ust. 1 ustawy o VAT");
+    check(r3.candidates[0].query === "art. 86 ust. 1 ustawy o podatku od towarów i usług", "VAT alias");
+    check(r3.tax === "VAT", "VAT tax");
+    const r4 = refineQuery("art. 15d");
+    check(r4.candidates[0].query === "art. 15d" && r4.notes.some((n) => /nie podano ustawy/.test(n)), "przepis bez ustawy -> ostrzezenie");
+
+    check(refineQuery("ulga badawczo-rozwojowa").mode === "phrase", "krotkie haslo -> fraza najpierw");
+    check(refineQuery("ulga badawczo-rozwojowa").candidates[1].fullPhrase === false, "fraza -> fallback na slowa");
+    const long = refineQuery("jakie są skutki braku należytej staranności przy weryfikacji kontrahenta w VAT");
+    check(long.mode === "keywords" && !/\b(jakie|są|przy|w)\b/.test(long.candidates[0].query), `dlugie -> bez slow funkcyjnych: ${long.candidates[0].query}`);
+    check(refineQuery("art. 15d ustawy o CIT", { autoRefine: false }).mode === "raw", "autoRefine=false -> 1:1");
+    check(refineQuery("art. 15d", { fullPhrase: false }).mode !== "article", "fullPhrase=false -> bez frazy przepisu");
+    check(refineQuery("x y", { fullPhrase: true }).candidates[0].fullPhrase === true, "jawne fullPhrase=true");
+
+    check(stem("staranności") === stem("staranność"), "stem: fleksja");
+
+    const rows = [
+        { ID_INFORMACJI: "1", SYG: "A.4012.1", TEZA: "Mechanizm podzielonej (split payment)", DT_WYD: "2026-01-01" },
+        { ID_INFORMACJI: "2", SYG: "B.4010.1", TEZA: "Należyta staranność kontrahenta a art. 15d", DT_WYD: "2020-01-01" },
+        { ID_INFORMACJI: "3", SYG: "C.4010.1", TEZA: "IP Box", DT_WYD: "2025-01-01" },
+    ];
+    const rr = rerankRows(rows, r);
+    check(rr[0].ID_INFORMACJI === "2", `rerank: teza ze slowami kluczowymi na gorze (${rr.map((x) => x.ID_INFORMACJI)})`);
+    check(rr[1].ID_INFORMACJI === "3", "rerank: zgodny podatek (4010) przed niezgodnym");
+    check(Math.abs(keywordCoverage(rows, ["staranność"]) - 1 / 3) < 1e-9, "coverage 1/3");
+
+    const weakRef = refineQuery("leasing samochodu osobowego wykup prywatny");
+    const weak = weakResultsHint(rows, weakRef);
+    check(weak && weak.includes("slabe wyniki") && weak.includes("fullPhrase=true"), "slabe wyniki -> podpowiedz");
+    check(weakResultsHint(rows, r) === null, "tryb przepisu -> bez ostrzezenia o slabych wynikach");
+
+    const old = [1, 2, 3].map((i) => ({ ID_INFORMACJI: String(i), TEZA: "x", DT_WYD: "2011-05-05" }));
+    const rh = recencyHint(old, "trafnosc", new Date("2026-12-01"));
+    check(rh && rh.includes('dateFrom="2023-01-01"'), `recency hint: ${rh}`);
+    check(recencyHint(old, "data_desc", new Date("2026-12-01")) === null, "data_desc -> bez recency hint");
+
+    check(normalizeSignature(" 0111-kdib1-1.4010.384.2019.1.śs ") === "0111-KDIB1-1.4010.384.2019.1.ŚS", "sygnatura: trim + wielkie litery (PL)");
+
+    check(
+        JSON.stringify(parseSuggestions({ results: [{ suggestion: "art. " }, { suggestion: "art.3" }, { suggestion: "art. 15d ustawy" }] }, "art. 15d")) ===
+            JSON.stringify(["art. 15d ustawy"]),
+        "suggest: obciete podpowiedzi odsiane",
+    );
+
+    check(validateArgs("search", { query: "x", pageSize: "10" })?.code === "invalid_args", "validateArgs: zly typ");
+    check(validateArgs("search", {})?.code === "missing_arg", "validateArgs: brak wymaganego");
+    check(validateArgs("search", { query: "x", autoRefine: false }) === null, "validateArgs: OK");
+}
+
+// --- formatter: linie autoRefine i podpowiedzi ------------------------------
+{
+    const raw = fx("search-angola.json");
+    const text = formatSearchResults("H:", raw, "Angola", {
+        notes: ["test-nota"],
+        hints: ["[slabe wyniki] test"],
+        effectiveQuery: "Angola [fraza]",
+        rerankedPool: 50,
+    });
+    check(text.includes("[autoRefine] test-nota"), "format: nota autoRefine");
+    check(text.includes('zapytanie wyslane do EUREKI: "Angola [fraza]"'), "format: zapytanie efektywne");
+    check(text.includes("[slabe wyniki] test"), "format: podpowiedz jakosci");
+    check(text.includes("przeszeregowane lokalnie"), "format: info o przeszeregowaniu");
+}
 
 if (failures.length === 0) {
     console.log("OK parse - fixtures + drift guard + formattery.");
