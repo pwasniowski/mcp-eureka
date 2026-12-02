@@ -8,6 +8,8 @@ export type SortMode = keyof typeof SORT_MODES;
 export type SortParam = SortMode | "auto";
 export declare const SORT_KEYS: SortParam[];
 export declare function resolveSort(sort: SortParam | undefined, mode: string, fullPhrase: boolean): SortMode;
+/** Blad przejsciowy: timeout, zerwane polaczenie albo 502/503/504 EUREKI. */
+export declare function bladPrzejsciowy(err: unknown): boolean;
 export declare function stripHtml(s: string): string;
 export declare function reflowText(text: string): string;
 export declare function searchDriftError(resp: unknown): string | null;
@@ -121,5 +123,6 @@ export declare function validateArgs(toolName: string, args: Record<string, unkn
     code: ErrorCode;
 } | null;
 export declare function normalizeSignature(sig: string): string;
+export declare function zPelnymTekstem<T>(wynik: T): T;
 export {};
 //# sourceMappingURL=index.d.ts.map

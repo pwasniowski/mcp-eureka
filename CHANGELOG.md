@@ -3,6 +3,12 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) +
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-02
+
+### Naprawione
+- Pelny tekst odpowiedzi jest teraz takze w `structuredContent.text`. Claude Code pokazuje modelowi tylko `structuredContent`, gdy jest obecne - tekst z `content` (np. sklad zarzadu, tresc przepisu, uzasadnienie) do niego nie docieral (zgloszone 2026-12-02).
+- Jedno automatyczne ponowienie zapytania do EUREKI po timeoucie, zerwanym polaczeniu lub HTTP 502/503/504 (zgloszone: timeout 30 s, drugie wywolanie przechodzilo). Limit pojedynczej proby 25 s. Bledy 4xx nie sa ponawiane.
+
 ## [1.4.0] - 2026-12-01
 
 Fork `pwasniowski/mcp-eureka`, paczka `@legal-link/mcp-eureka`. Zmiana kontraktu

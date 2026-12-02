@@ -25,6 +25,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SECTION_KEYS = exports.MIN_PHRASE_HITS = exports.SORT_KEYS = void 0;
 exports.resolveSort = resolveSort;
+exports.bladPrzejsciowy = bladPrzejsciowy;
 exports.stripHtml = stripHtml;
 exports.reflowText = reflowText;
 exports.searchDriftError = searchDriftError;
@@ -47,6 +48,7 @@ exports.sliceContent = sliceContent;
 exports.formatInterpretation = formatInterpretation;
 exports.validateArgs = validateArgs;
 exports.normalizeSignature = normalizeSignature;
+exports.zPelnymTekstem = zPelnymTekstem;
 const index_js_1 = require("@modelcontextprotocol/sdk/server/index.js");
 const stdio_js_1 = require("@modelcontextprotocol/sdk/server/stdio.js");
 const types_js_1 = require("@modelcontextprotocol/sdk/types.js");
@@ -56,7 +58,7 @@ const https_1 = __importDefault(require("https"));
 // ---------------------------------------------------------------------------
 const BASE_URL = "https://eureka.mf.gov.pl/api/public/v1";
 const DOC_UI_URL = (id) => `https://eureka.mf.gov.pl/informacje/podglad/${id}`;
-const HTTP_TIMEOUT_MS = 30000;
+const HTTP_TIMEOUT_MS = 25000;
 const USER_AGENT = "Mozilla/5.0 (compatible; mcp-eureka/1.0; MCP connector for KIS individual tax rulings)";
 // KATEGORIA_INFORMACJI w slowniku EUREKA: 1 = "Interpretacja indywidualna",
 // 2 = "Zmiana interpretacji indywidualnej". Faseta przyjmuje TABLICE LICZB.
@@ -95,7 +97,26 @@ function resolveSort(sort, mode, fullPhrase) {
         return sort;
     return mode === "article" || fullPhrase ? "data_desc" : "trafnosc";
 }
+/** Blad przejsciowy: timeout, zerwane polaczenie albo 502/503/504 EUREKI. */
+function bladPrzejsciowy(err) {
+    const e = err;
+    return (["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "EAI_AGAIN"].includes(e?.code ?? "") ||
+        /HTTP timeout|socket hang up|network socket disconnected|^HTTP 50[234] /i.test(e?.message ?? ""));
+}
+/** 1.4.1: jedno automatyczne ponowienie po bledzie przejsciowym (zgloszone 2026-12-02:
+ *  timeout 30 s, drugie wywolanie recznie przeszlo). Bledy 4xx nie sa ponawiane. */
 async function httpJson(opts) {
+    try {
+        return await httpJsonRaz(opts);
+    }
+    catch (err) {
+        if (!bladPrzejsciowy(err))
+            throw err;
+        await new Promise((r) => setTimeout(r, 1500));
+        return httpJsonRaz(opts);
+    }
+}
+async function httpJsonRaz(opts) {
     const { method, path, query, body } = opts;
     const qs = query
         ? "?" +
@@ -1220,7 +1241,7 @@ function validateArgs(toolName, args) {
     }
     return null;
 }
-const server = new index_js_1.Server({ name: "mcp-eureka", version: "1.4.0" }, // sync z package.json "version"
+const server = new index_js_1.Server({ name: "mcp-eureka", version: "1.4.1" }, // sync z package.json "version"
 { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(types_js_1.ListToolsRequestSchema, async () => ({
     tools: TOOLS.map((t) => ({
@@ -1340,6 +1361,30 @@ async function smartSearch(a, headline) {
 // spacjami albo malymi literami - filtr SYG w EUREKA jest czuly na wielkosc liter.
 function normalizeSignature(sig) {
     return sig.trim().replace(/\s+/g, "").toLocaleUpperCase("pl-PL");
+}
+// Claude Code (i niektore inne klienty MCP) pokazuja modelowi TYLKO structuredContent, gdy jest
+// obecne - pelny tekst odpowiedzi (content[].text) wtedy ginie (zgloszone 2026-12-02: sklad zarzadu,
+// tresc przepisu). Dlatego kazdy wynik z structuredContent dostaje w nim tez pole "text" z pelna trescia.
+function zPelnymTekstem(wynik) {
+    const r = wynik;
+    const sc = r?.structuredContent;
+    if (!sc || typeof sc !== "object" || Array.isArray(sc) || !Array.isArray(r.content))
+        return wynik;
+    const tekst = r.content.filter((c) => c?.type === "text" && typeof c.text === "string").map((c) => c.text).join("\n\n");
+    if (!tekst)
+        return wynik;
+    const klucz = "text" in sc ? "tresc_pelna" : "text";
+    r.structuredContent = { [klucz]: tekst, ...sc };
+    return wynik;
+}
+{
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const zarejestruj = server.setRequestHandler.bind(server);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    server.setRequestHandler = (schema, handler) => zarejestruj(schema, schema === types_js_1.CallToolRequestSchema
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ? async (...a) => zPelnymTekstem(await handler(...a))
+        : handler);
 }
 server.setRequestHandler(types_js_1.CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;

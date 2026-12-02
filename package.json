@@ -1,6 +1,6 @@
 {
   "name": "@legal-link/mcp-eureka",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "MCP server - polskie interpretacje indywidualne (KIS) przez publiczne API EUREKA (eureka.mf.gov.pl)",
   "main": "dist/index.js",
   "bin": {

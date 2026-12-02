@@ -34,7 +34,7 @@ import https from "https";
 const BASE_URL = "https://eureka.mf.gov.pl/api/public/v1";
 const DOC_UI_URL = (id: string) =>
     `https://eureka.mf.gov.pl/informacje/podglad/${id}`;
-const HTTP_TIMEOUT_MS = 30000;
+const HTTP_TIMEOUT_MS = 25000;
 const USER_AGENT =
     "Mozilla/5.0 (compatible; mcp-eureka/1.0; MCP connector for KIS individual tax rulings)";
 
@@ -96,7 +96,28 @@ interface HttpOpts {
     body?: unknown;
 }
 
+/** Blad przejsciowy: timeout, zerwane polaczenie albo 502/503/504 EUREKI. */
+export function bladPrzejsciowy(err: unknown): boolean {
+    const e = err as { code?: string; message?: string };
+    return (
+        ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "EAI_AGAIN"].includes(e?.code ?? "") ||
+        /HTTP timeout|socket hang up|network socket disconnected|^HTTP 50[234] /i.test(e?.message ?? "")
+    );
+}
+
+/** 1.4.1: jedno automatyczne ponowienie po bledzie przejsciowym (zgloszone 2026-12-02:
+ *  timeout 30 s, drugie wywolanie recznie przeszlo). Bledy 4xx nie sa ponawiane. */
 async function httpJson<T>(opts: HttpOpts): Promise<T> {
+    try {
+        return await httpJsonRaz<T>(opts);
+    } catch (err) {
+        if (!bladPrzejsciowy(err)) throw err;
+        await new Promise((r) => setTimeout(r, 1500));
+        return httpJsonRaz<T>(opts);
+    }
+}
+
+async function httpJsonRaz<T>(opts: HttpOpts): Promise<T> {
     const { method, path, query, body } = opts;
     const qs = query
         ? "?" +
@@ -1514,7 +1535,7 @@ export function validateArgs(
 }
 
 const server = new Server(
-    { name: "mcp-eureka", version: "1.4.0" }, // sync z package.json "version"
+    { name: "mcp-eureka", version: "1.4.1" }, // sync z package.json "version"
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
 );
 
@@ -1653,6 +1674,33 @@ async function smartSearch(
 // spacjami albo malymi literami - filtr SYG w EUREKA jest czuly na wielkosc liter.
 export function normalizeSignature(sig: string): string {
     return sig.trim().replace(/\s+/g, "").toLocaleUpperCase("pl-PL");
+}
+
+// Claude Code (i niektore inne klienty MCP) pokazuja modelowi TYLKO structuredContent, gdy jest
+// obecne - pelny tekst odpowiedzi (content[].text) wtedy ginie (zgloszone 2026-12-02: sklad zarzadu,
+// tresc przepisu). Dlatego kazdy wynik z structuredContent dostaje w nim tez pole "text" z pelna trescia.
+export function zPelnymTekstem<T>(wynik: T): T {
+    const r = wynik as unknown as { content?: Array<{ type?: string; text?: string }>; structuredContent?: unknown };
+    const sc = r?.structuredContent;
+    if (!sc || typeof sc !== "object" || Array.isArray(sc) || !Array.isArray(r.content)) return wynik;
+    const tekst = r.content.filter((c) => c?.type === "text" && typeof c.text === "string").map((c) => c.text).join("\n\n");
+    if (!tekst) return wynik;
+    const klucz = "text" in (sc as Record<string, unknown>) ? "tresc_pelna" : "text";
+    r.structuredContent = { [klucz]: tekst, ...(sc as Record<string, unknown>) };
+    return wynik;
+}
+{
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const zarejestruj = server.setRequestHandler.bind(server) as (...a: any[]) => unknown;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (server as any).setRequestHandler = (schema: unknown, handler: (...a: any[]) => unknown) =>
+        zarejestruj(
+            schema,
+            schema === CallToolRequestSchema
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                ? async (...a: any[]) => zPelnymTekstem(await handler(...a))
+                : handler,
+        );
 }
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
