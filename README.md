@@ -1,5 +1,27 @@
 # mcp-eureka
 
+## Instalacja (zalecana, Windows / macOS / Linux)
+
+Jednorazowo w terminalu (wymaga Node.js 20+):
+
+```bash
+npm install -g https://github.com/pwasniowski/mcp-eureka/archive/refs/heads/main.tar.gz
+```
+
+Potem w `claude_desktop_config.json` (sciezke do folderu sprawdzisz komenda `npm root -g`):
+
+```json
+"eureka": { "command": "node", "args": ["<npm root -g>/@legal-link/mcp-eureka/dist/index.js"] }
+```
+
+Windows, domyslnie: `C:\\Users\\<uzytkownik>\\AppData\\Roaming\\npm\\node_modules\\@legal-link\\mcp-eureka\\dist\\index.js`.
+Aktualizacja: ta sama komenda `npm install -g ...`, potem restart Claude.
+
+Gotowy `dist/` jest w repozytorium, wiec instalacja niczego nie kompiluje (kilka sekund).
+Uruchamianie przez `npx -y github:...` (opisane nizej) tez dziala, ale przy pierwszym starcie
+bywa wolniejsze niz limit startu Claude Desktop.
+
+
 MCP server dla polskich **interpretacji indywidualnych** (Dyrektor Krajowej
 Informacji Skarbowej) przez **publiczne API systemu EUREKA** Ministerstwa
 Finansów (`eureka.mf.gov.pl`).
